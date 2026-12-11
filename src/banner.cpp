@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 
 #include "qrcodegen.hpp"
+#include "sensorstream_driver/transports.hpp"
 
 namespace {
 
@@ -72,15 +73,12 @@ static std::string get_local_ip() {
 
 namespace sensorstream {
 
-void print_banner(int wifi_port, int usb_port) {
+void print_banner(const TransportConfig& config) {
   const char* BOLD  = "\033[1m";
   const char* CYAN  = "\033[36m";
   const char* GREEN = "\033[32m";
   const char* DIM   = "\033[2m";
   const char* RESET = "\033[0m";
-
-  std::string ip        = get_local_ip();
-  std::string wifi_addr = ip + ":" + std::to_string(wifi_port);
 
   printf("\n");
   printf("  %s%s╔══════════════════════════════════════╗%s\n", BOLD, CYAN, RESET);
@@ -88,9 +86,16 @@ void print_banner(int wifi_port, int usb_port) {
   printf("  %s%s╚══════════════════════════════════════╝%s\n", BOLD, CYAN, RESET);
   printf("\n");
 
-  printf("  %s%sWiFi%s  %s%s%s%s\n",   BOLD, GREEN, RESET, BOLD, CYAN, wifi_addr.c_str(), RESET);
-  printf("  %s%sUSB port %s%s%s %d\n",
-         BOLD, GREEN, RESET, BOLD, CYAN, usb_port);
+  if (config.usb_enabled) {
+    printf("  %s%sUSB port%s  %s%s%u%s\n", BOLD, GREEN, RESET, BOLD, CYAN, config.usb_port, RESET);
+  }
+  if (!config.wifi_enabled) {
+    fflush(stdout);
+    return;
+  }
+  const auto ip = config.wifi_bind_address == "0.0.0.0" ? get_local_ip() : config.wifi_bind_address;
+  const auto wifi_addr = ip + ":" + std::to_string(config.wifi_port);
+  printf("  %s%sWiFi%s  %s%s%s%s\n", BOLD, GREEN, RESET, BOLD, CYAN, wifi_addr.c_str(), RESET);
   printf("\n");
 
   printf("  %sScan to connect (WiFi):%s\n", DIM, RESET);

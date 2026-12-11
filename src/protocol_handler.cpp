@@ -1,397 +1,173 @@
 #include "sensorstream_driver/protocol_handler.hpp"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#include <usbmuxd.h>
-
 #include <algorithm>
-#include <cerrno>
-#include <chrono>
-#include <cstring>
-#include <limits>
-#include <numeric>
-#include <rclcpp/rclcpp.hpp>
-#include <stdexcept>
-#include <thread>
+#include <utility>
 
 namespace sensorstream {
+namespace {
 
-static rclcpp::Logger& logger() {
-  static rclcpp::Logger inst = rclcpp::get_logger("sensorstream");
-  return inst;
+constexpr std::size_t kWifiHeader = 13;  // id, sequence, final flag, size
+constexpr std::size_t kUsbHeader = 16;   // version, type, tag, size
+constexpr uint32_t kUsbData = 200;
+constexpr uint32_t kUsbHeartbeat = 201;
+constexpr std::size_t kMaxRetainedBytes = 2 * 1024 * 1024;
+
+uint32_t read_be32(const uint8_t* p) {
+  return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | p[3];
 }
 
-// -------------------------
-// ChunkReceiver
-// -------------------------
+}  // namespace
 
-ChunkReceiver::ChunkReceiver(uint32_t message_id) : message_id_(message_id) {}
+StreamDecoder::StreamDecoder(Transport transport, MessageHandler handler, TransportStats& stats)
+    : transport_(transport),
+      handler_(std::move(handler)),
+      stats_(stats) {}
 
-void ChunkReceiver::add_chunk(uint32_t sequence, std::vector<uint8_t> data, bool is_last) {
-  if (chunks_.count(sequence)) {
-    RCLCPP_WARN(logger(), "Duplicate chunk %u for msg %u, ignoring", sequence, message_id_);
+void StreamDecoder::dispatch(const uint8_t* data, std::size_t size) {
+  sensor::SensorMessage message;
+  // Both frame parsers bound the payload well below protobuf's int limit.
+  if (!size || !message.ParseFromArray(data, static_cast<int>(size)) ||
+      message.sensor_data_case() == sensor::SensorMessage::SENSOR_DATA_NOT_SET ||
+      !handler_(std::move(message))) {
+    ++stats_.rejected;
+  }
+}
+
+void StreamDecoder::discard(uint32_t id) {
+  auto it = pending_.find(id);
+  if (it == pending_.end()) return;
+  pending_bytes_ -= it->second.bytes;
+  pending_.erase(it);
+  ++stats_.rejected;
+}
+
+void StreamDecoder::wifi_chunk(const uint8_t* header, const uint8_t* data, std::size_t size,
+                               Clock::time_point now) {
+  const uint32_t id = read_be32(header);
+  const uint32_t seq = read_be32(header + 4);
+  const bool final = header[8] != 0;
+  if (seq == 0 && final) {
+    discard(id);
+    dispatch(data, size);  // The receive buffer is valid until dispatch returns.
     return;
   }
-  chunks_.emplace(sequence, std::move(data));
-  if (is_last) last_received_ = true;
+
+  auto it = pending_.find(id);
+  if (seq == 0 && it != pending_.end() && it->second.next != 0) {
+    // A fresh first chunk starts a new message after ID reuse.
+    discard(id);
+    it = pending_.end();
+  }
+  if (it == pending_.end()) {
+    if (pending_.size() == kMaxPending) {
+      ++stats_.rejected;
+      return;
+    }
+    it = pending_.try_emplace(id).first;
+    it->second.started = now;
+    it->second.data.swap(spare_);
+  }
+
+  auto& msg = it->second;
+  if ((msg.last && (seq > *msg.last || final != (seq == *msg.last))) ||
+      (final && (seq < msg.next || (!msg.later.empty() && seq < msg.later.rbegin()->first)))) {
+    discard(id);
+    return;
+  }
+  if (seq < msg.next || msg.later.count(seq)) return;
+  if (size > kMaxMessageBytes - pending_bytes_) {
+    discard(id);
+    return;
+  }
+  msg.bytes += size;
+  pending_bytes_ += size;
+  if (final) msg.last = seq;
+  if (seq != msg.next) {
+    msg.later.try_emplace(seq, data, data + size);
+    return;
+  }
+  msg.data.insert(msg.data.end(), data, data + size);
+  ++msg.next;
+  while (!msg.later.empty() && msg.later.begin()->first == msg.next) {
+    const auto& chunk = msg.later.begin()->second;
+    msg.data.insert(msg.data.end(), chunk.begin(), chunk.end());
+    msg.later.erase(msg.later.begin());
+    ++msg.next;
+  }
+  if (!msg.last || msg.next <= *msg.last) return;
+
+  pending_bytes_ -= msg.bytes;
+  dispatch(msg.data.data(), msg.data.size());
+  if (msg.data.capacity() <= kMaxRetainedBytes && msg.data.capacity() > spare_.capacity()) {
+    msg.data.clear();
+    spare_.swap(msg.data);
+  }
+  pending_.erase(it);
 }
 
-bool ChunkReceiver::is_complete() const {
-  if (!last_received_) return false;
-  uint32_t max_seq = std::max_element(chunks_.begin(), chunks_.end(),
-    [](const auto& a, const auto& b) { return a.first < b.first; })->first;
-  for (uint32_t i = 0; i <= max_seq; ++i) {
-    if (!chunks_.count(i)) return false;
+void StreamDecoder::usb_frame(const uint8_t* header, const uint8_t* data, std::size_t size) {
+  const uint32_t type = read_be32(header + 4);
+  if (type == kUsbHeartbeat) return;
+  // The inner protobuf length excludes its own four bytes.
+  if (type != kUsbData || size < 4 || read_be32(data) != size - 4) {
+    ++stats_.rejected;
+    return;
+  }
+  dispatch(data + 4, size - 4);
+}
+
+bool StreamDecoder::expire(Clock::time_point now) {
+  for (auto it = pending_.begin(); it != pending_.end();) {
+    auto entry = it++;
+    if (now - entry->second.started >= kTimeout) discard(entry->first);
+  }
+  // A partial framing header or payload cannot be skipped safely on TCP.
+  if (partial_since_ && now - *partial_since_ >= kTimeout) {
+    ++stats_.rejected;
+    return false;
   }
   return true;
 }
 
-std::vector<uint8_t> ChunkReceiver::reconstruct() const {
-  uint32_t max_seq = std::max_element(chunks_.begin(), chunks_.end(),
-    [](const auto& a, const auto& b) { return a.first < b.first; })->first;
-  std::vector<uint8_t> result;
-  for (uint32_t i = 0; i <= max_seq; ++i) {
-    const auto& chunk = chunks_.at(i);
-    result.insert(result.end(), chunk.begin(), chunk.end());
-  }
-  return result;
-}
-
-// -------------------------
-// Helpers
-// -------------------------
-
-static void set_recv_timeout(int sock, int timeout_ms) {
-  struct timeval tv;
-  tv.tv_sec  = timeout_ms / 1000;
-  tv.tv_usec = (timeout_ms % 1000) * 1000;
-  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-}
-
-static constexpr size_t RECV_BUF_SIZE = 65536;
-
-static uint32_t read_be32(const uint8_t* p) {
-  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
-}
-
-static uint32_t read_net32(const uint8_t* p) {
-  uint32_t v;
-  std::memcpy(&v, p, 4);
-  return ntohl(v);
-}
-
-static void dispatch_protobuf(const uint8_t* data, size_t len,
-                               const MessageCallbacks& cb,
-                               const char* transport) {
-  if (len > static_cast<size_t>(std::numeric_limits<int>::max())) {
-    RCLCPP_ERROR(logger(), "%s: protobuf message too large (%zu bytes)", transport, len);
-    return;
-  }
-  sensor::SensorMessage msg;
-  if (!msg.ParseFromArray(data, static_cast<int>(len))) {
-    RCLCPP_ERROR(logger(), "%s: failed to parse protobuf message", transport);
-    return;
-  }
-
-  if (msg.has_camera()) {
-    const auto& cam = msg.camera();
-    CameraFrame frame;
-    const std::string& raw = cam.image_data();
-    frame.jpeg_data.assign(reinterpret_cast<const uint8_t*>(raw.data()),
-                           reinterpret_cast<const uint8_t*>(raw.data()) + raw.size());
-    frame.timestamp_ns = cam.timestamp();
-    if (cb.on_camera) cb.on_camera(std::move(frame));
-    RCLCPP_DEBUG(logger(), "%s camera frame dispatched", transport);
-
-  } else if (msg.has_imu()) {
-    if (cb.on_imu) cb.on_imu(msg.imu());
-
-  } else if (msg.has_depth()) {
-    const auto& d = msg.depth();
-    const std::string& raw = d.depth_data();
-    if (raw.size() % sizeof(uint16_t) != 0) {
-      RCLCPP_ERROR(logger(), "%s: depth data size not a multiple of 2", transport);
-      return;
-    }
-    DepthFrame frame;
-    frame.width  = d.width();
-    frame.height = d.height();
-    frame.timestamp_ns = d.timestamp();
-    frame.frame_id = d.frame_id();
-    frame.depth_data.resize(raw.size() / sizeof(uint16_t));
-    std::memcpy(frame.depth_data.data(), raw.data(), raw.size());
-    if (cb.on_depth) cb.on_depth(std::move(frame));
-    RCLCPP_DEBUG(logger(), "%s depth frame dispatched", transport);
-
-  } else if (msg.has_gps()) {
-    if (cb.on_gps) cb.on_gps(msg.gps());
-    RCLCPP_DEBUG(logger(), "%s GPS fix dispatched", transport);
-
-  } else if (msg.has_pointcloud()) {
-    if (cb.on_pointcloud) cb.on_pointcloud(msg.pointcloud());
-    RCLCPP_DEBUG(logger(), "%s pointcloud dispatched", transport);
-
-  } else {
-    RCLCPP_WARN(logger(), "%s: unknown protobuf message type", transport);
-  }
-}
-
-// -------------------------
-// USB handler (PeerTalk)
-// -------------------------
-
-static constexpr uint32_t USB_FRAME_TYPE_DATA      = 200;
-static constexpr uint32_t USB_FRAME_TYPE_HEARTBEAT = 201;
-static constexpr size_t   PEERTALK_HEADER_SIZE     = 16;
-
-// Returns true if at least one valid frame was received (real iPhone connected).
-static bool handle_usb_connection(int sock, const MessageCallbacks& cb,
-                                  const std::atomic<bool>& stop_flag) {
-  set_recv_timeout(sock, 200);
-
-  std::vector<uint8_t> buf;
-  buf.reserve(RECV_BUF_SIZE * 4);
-  size_t offset = 0;
-  bool ever_received_data = false;
-
-  while (!stop_flag.load()) {
-    uint8_t tmp[RECV_BUF_SIZE];
-    ssize_t n = recv(sock, tmp, sizeof(tmp), 0);
-    if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK) continue;  // timeout, re-check stop flag
-      RCLCPP_ERROR(logger(), "USB: recv error: %s", strerror(errno));
-      break;
-    }
-    if (n == 0) break;  // orderly close
-
-    if (!ever_received_data) {
-      ever_received_data = true;
-      RCLCPP_INFO(logger(), "USB: iPhone connected");
-    }
-
-    buf.insert(buf.end(), tmp, tmp + n);
-
-    // Process all complete PeerTalk frames
-    while (true) {
-      size_t available = buf.size() - offset;
-      if (available < PEERTALK_HEADER_SIZE) break;
-
-      const uint8_t* h = buf.data() + offset;
-      // [version:4][type:4][tag:4][payload_size:4]  — big-endian network order
-      uint32_t frame_type   = read_net32(h + 4);
-      uint32_t payload_size = read_net32(h + 12);
-
-      if (available < PEERTALK_HEADER_SIZE + payload_size) break;
-
-      const uint8_t* payload = h + PEERTALK_HEADER_SIZE;
-
-      if (frame_type == USB_FRAME_TYPE_DATA) {
-        // [length:4][protobuf:variable]
-        if (payload_size >= 4) {
-          uint32_t pb_len = read_net32(payload);
-          if (payload_size >= 4 + pb_len) {
-            dispatch_protobuf(payload + 4, pb_len, cb, "USB");
-          }
-        }
-      } else if (frame_type == USB_FRAME_TYPE_HEARTBEAT) {
-        // ignore
-      } else {
-        RCLCPP_WARN(logger(), "USB: unknown PeerTalk frame type %u", frame_type);
+bool StreamDecoder::feed(const uint8_t* data, std::size_t size, Clock::time_point now) {
+  if (!expire(now)) return false;
+  const bool wifi = transport_ == Transport::WiFi;
+  const std::size_t header_size = wifi ? kWifiHeader : kUsbHeader;
+  const std::size_t max_size = wifi ? kMaxMessageBytes : kMaxMessageBytes + 4;
+  while (size) {
+    // Bound transient storage even when a caller supplies many frames at once.
+    const auto count = std::min<std::size_t>(size, 65536);
+    buffer_.insert(buffer_.end(), data, data + count);
+    data += count;
+    size -= count;
+    std::size_t offset = 0;
+    while (buffer_.size() - offset >= header_size) {
+      const auto* h = buffer_.data() + offset;
+      const std::size_t length = read_be32(h + header_size - 4);
+      if (length > max_size ||
+          (wifi && (h[8] > 1 || read_be32(h + 4) >= kMaxChunks || length == 0))) {
+        ++stats_.rejected;
+        return false;
       }
-
-      offset += PEERTALK_HEADER_SIZE + payload_size;
+      if (length > buffer_.size() - offset - header_size) break;
+      if (wifi)
+        wifi_chunk(h, h + header_size, length, now);
+      else
+        usb_frame(h, h + header_size, length);
+      offset += header_size + length;
     }
-
-    // Compact buffer when at least half is consumed data
-    if (offset > 0 && offset >= buf.size() / 2) {
-      buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(offset));
-      offset = 0;
-    }
-  }
-
-  if (ever_received_data) {
-    RCLCPP_INFO(logger(), "USB: iPhone disconnected");
-  }
-  return ever_received_data;
-}
-
-void start_usb_client(MessageCallbacks callbacks, int port,
-                      const std::atomic<bool>& stop_flag) {
-  constexpr int RETRY_DELAY_S = 3;
-  constexpr int POLL_DELAY_S  = 1;
-  bool connect_fail_logged = false;
-
-  while (!stop_flag.load()) {
-    // Query usbmuxd for connected devices
-    usbmuxd_device_info_t* devices = nullptr;
-    int count = usbmuxd_get_device_list(&devices);
-
-    if (count <= 0 || !devices) {
-      if (devices) usbmuxd_device_list_free(&devices);
-      connect_fail_logged = false;
-      std::this_thread::sleep_for(std::chrono::seconds(POLL_DELAY_S));
-      continue;
-    }
-
-    // Use the first USB-connected device
-    uint32_t handle = devices[0].handle;
-    if (!connect_fail_logged) {
-      RCLCPP_INFO(logger(), "USB: found device \"%s\", connecting to port %d",
-                  devices[0].udid, port);
-    }
-    usbmuxd_device_list_free(&devices);
-
-    // Connect directly to the device port via usbmuxd — no iproxy needed
-    int sock = usbmuxd_connect(handle, static_cast<uint16_t>(port));
-    if (sock < 0) {
-      if (!connect_fail_logged) {
-        RCLCPP_WARN(logger(), "USB: usbmuxd_connect failed (device may be in use by another instance)");
-        connect_fail_logged = true;
+    if (offset) {
+      buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(offset));
+      // A single unusually large frame should not pin its full receive buffer
+      // for the lifetime of the connection. Only a partial next frame remains.
+      if (buffer_.capacity() > kMaxRetainedBytes) {
+        std::vector<uint8_t>(buffer_).swap(buffer_);
       }
-      std::this_thread::sleep_for(std::chrono::seconds(RETRY_DELAY_S));
-      continue;
+      partial_since_.reset();
     }
-
-    connect_fail_logged = false;
-    bool had_data = handle_usb_connection(sock, callbacks, stop_flag);
-    usbmuxd_disconnect(sock);
-
-    if (had_data) {
-      RCLCPP_INFO(logger(), "USB: connection ended, retrying in %ds", RETRY_DELAY_S);
-      std::this_thread::sleep_for(std::chrono::seconds(RETRY_DELAY_S));
-    }
+    if (!buffer_.empty() && !partial_since_) partial_since_ = now;
   }
-}
-
-// -------------------------
-// WiFi handler (TCP chunked)
-// -------------------------
-
-static constexpr size_t WIFI_HEADER_SIZE = 13;  // [msg_id:4][seq:4][is_last:1][data_size:4]
-
-static void handle_wifi_connection(int sock, const sockaddr_in& addr,
-                                   const MessageCallbacks& cb,
-                                   const std::atomic<bool>& stop_flag) {
-  set_recv_timeout(sock, 200);
-
-  char addr_str[INET_ADDRSTRLEN];
-  inet_ntop(AF_INET, &addr.sin_addr, addr_str, sizeof(addr_str));
-  RCLCPP_INFO(logger(), "WiFi connection established with %s:%d",
-              addr_str, ntohs(addr.sin_port));
-
-  std::vector<uint8_t> buf;
-  buf.reserve(RECV_BUF_SIZE * 4);
-  size_t offset = 0;
-
-  // message_id -> ChunkReceiver. Stale entries (lost chunk, ID wrap) are evicted
-  // when a new message_id arrives that collides with an incomplete entry.
-  std::unordered_map<uint32_t, ChunkReceiver> receivers;
-
-  while (!stop_flag.load()) {
-    uint8_t tmp[RECV_BUF_SIZE];
-    ssize_t n = recv(sock, tmp, sizeof(tmp), 0);
-    if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK) continue;  // timeout, re-check stop flag
-      RCLCPP_ERROR(logger(), "WiFi: recv error from %s:%d: %s",
-                   addr_str, ntohs(addr.sin_port), strerror(errno));
-      break;
-    }
-    if (n == 0) {
-      RCLCPP_INFO(logger(), "WiFi connection closed by %s:%d",
-                  addr_str, ntohs(addr.sin_port));
-      break;
-    }
-
-    buf.insert(buf.end(), tmp, tmp + n);
-
-    while (true) {
-      size_t available = buf.size() - offset;
-      if (available < WIFI_HEADER_SIZE) break;
-
-      const uint8_t* h = buf.data() + offset;
-      uint32_t message_id = read_be32(h);
-      uint32_t sequence   = read_be32(h + 4);
-      bool     is_last    = h[8] != 0;
-      uint32_t data_size  = read_be32(h + 9);
-
-      if (available < WIFI_HEADER_SIZE + data_size) break;
-
-      const uint8_t* payload = h + WIFI_HEADER_SIZE;
-      std::vector<uint8_t> chunk(payload, payload + data_size);
-      offset += WIFI_HEADER_SIZE + data_size;
-
-      auto it = receivers.find(message_id);
-      if (it == receivers.end()) {
-        // If this message_id was seen before but never completed, it's a stale
-        // entry that was already erased. A fresh entry is correct here.
-        it = receivers.emplace(message_id, ChunkReceiver(message_id)).first;
-      } else if (sequence == 0) {
-        // sequence 0 always starts a new message — evict any stale incomplete entry
-        RCLCPP_WARN(logger(), "WiFi: evicting stale incomplete receiver for msg_id=%u", message_id);
-        it->second = ChunkReceiver(message_id);
-      }
-      it->second.add_chunk(sequence, std::move(chunk), is_last);
-
-      if (it->second.is_complete()) {
-        auto complete = it->second.reconstruct();
-        receivers.erase(it);
-        dispatch_protobuf(complete.data(), complete.size(), cb, "WiFi");
-      }
-    }
-
-    // Compact buffer when at least half is consumed data
-    if (offset > 0 && offset >= buf.size() / 2) {
-      buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(offset));
-      offset = 0;
-    }
-  }
-}
-
-void start_wifi_server(MessageCallbacks callbacks, int port,
-                       const std::atomic<bool>& stop_flag) {
-  int server_sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (server_sock < 0) throw std::runtime_error("WiFi: failed to create server socket");
-
-  int opt = 1;
-  setsockopt(server_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-  set_recv_timeout(server_sock, 200);  // so accept() wakes up to re-check stop_flag
-
-  sockaddr_in addr{};
-  addr.sin_family      = AF_INET;
-  addr.sin_addr.s_addr = INADDR_ANY;
-  addr.sin_port        = htons(static_cast<uint16_t>(port));
-
-  if (bind(server_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
-    throw std::runtime_error("WiFi: bind failed");
-  if (listen(server_sock, 5) < 0)
-    throw std::runtime_error("WiFi: listen failed");
-
-  RCLCPP_INFO(logger(), "WiFi server listening on 0.0.0.0:%d", port);
-
-  while (!stop_flag.load()) {
-    sockaddr_in client_addr{};
-    socklen_t client_len = sizeof(client_addr);
-    int client_sock = accept(server_sock,
-                             reinterpret_cast<sockaddr*>(&client_addr), &client_len);
-    if (client_sock < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK) continue;  // timeout, re-check stop flag
-      if (!stop_flag.load()) {
-        RCLCPP_ERROR(logger(), "WiFi: accept failed: %s", strerror(errno));
-      }
-      continue;
-    }
-
-    // Spawn a thread per client; detach so it cleans itself up on disconnect.
-    // stop_flag outlives all threads since it lives in main().
-    std::thread([client_sock, client_addr, callbacks, &stop_flag]() {
-      handle_wifi_connection(client_sock, client_addr, callbacks, stop_flag);
-      close(client_sock);
-    }).detach();
-  }
-
-  close(server_sock);
+  return true;
 }
 
 }  // namespace sensorstream

@@ -1,280 +1,228 @@
-#include <atomic>
-#include <condition_variable>
-#include <mutex>
-#include <optional>
-#include <thread>
+#include "sensorstream_driver/sensorstream_node.hpp"
 
-#include <rclcpp/rclcpp.hpp>
-#include <sensor_msgs/msg/compressed_image.hpp>
-#include <sensor_msgs/msg/image.hpp>
-#include <sensor_msgs/msg/imu.hpp>
-#include <sensor_msgs/msg/nav_sat_fix.hpp>
-#include <sensor_msgs/msg/nav_sat_status.hpp>
-#include <sensor_msgs/msg/point_cloud2.hpp>
-#include <sensor_msgs/msg/point_field.hpp>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
+#include <camera_calibration_parsers/parse.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <rclcpp_components/register_node_macro.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+
+#include "publisher_worker.hpp"
 #include "sensorstream_driver/banner.hpp"
-#include "sensorstream_driver/protocol_handler.hpp"
+#include "sensorstream_driver/transports.hpp"
 
 namespace sensorstream {
+namespace {
 
-// -------------------------
-// Single-slot queue (keep-latest semantics)
-// -------------------------
+using CameraInfo = sensor_msgs::msg::CameraInfo;
+using Diagnostics = diagnostic_msgs::msg::DiagnosticArray;
+using Status = diagnostic_msgs::msg::DiagnosticStatus;
+using Clock = std::chrono::steady_clock;
 
 template <typename T>
-class LatestQueue {
-public:
-  void push(T item) {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      item_ = std::move(item);
+T setting(rclcpp::Node& node, const char* name, const T& value) {
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.read_only = true;
+  return node.declare_parameter<T>(name, value, descriptor);
+}
+
+std::string text_setting(rclcpp::Node& node, const char* name, const char* value = "") {
+  return setting(node, name, std::string(value));
+}
+
+int64_t positive(rclcpp::Node& node, const char* name, int64_t value, int64_t max) {
+  const auto result = setting(node, name, value);
+  if (result < 1 || result > max) {
+    throw std::invalid_argument(std::string(name) + " must be in [1, " + std::to_string(max) + "]");
+  }
+  return result;
+}
+
+TransportConfig transport_config(rclcpp::Node& node) {
+  TransportConfig config;
+  config.wifi_enabled = setting(node, "wifi_enabled", true);
+  config.usb_enabled = setting(node, "usb_enabled", usb_available());
+  config.wifi_port = static_cast<uint16_t>(positive(node, "wifi_port", config.wifi_port, 65535));
+  config.usb_port = static_cast<uint16_t>(positive(node, "usb_port", config.usb_port, 65535));
+  config.wifi_bind_address = setting(node, "wifi_bind_address", config.wifi_bind_address);
+  config.usb_udid = text_setting(node, "usb_udid");
+  config.max_wifi_clients = static_cast<std::size_t>(positive(node, "max_wifi_clients", 4, 32));
+  return config;
+}
+
+rclcpp::QoS image_qos() {
+  return rclcpp::QoS(rclcpp::KeepLast(5)).best_effort();
+}
+
+template <typename T>
+void metric(Status& status, const char* name, T value) {
+  auto& item = status.values.emplace_back();
+  item.key = name;
+  item.value = std::to_string(value);
+}
+
+}  // namespace
+
+struct SensorStreamNode::Driver {
+  explicit Driver(SensorStreamNode& node)
+      : node(node),
+        config(transport_config(node)),
+        camera(node, "color_image/compressed", image_qos(), text_setting(node, "camera_frame_id"),
+               1, [this](const auto& data, const auto& msg) { publish_camera_info(data, msg); }),
+        depth(node, "depth_image", rclcpp::QoS(10), text_setting(node, "depth_frame_id")),
+        imu(node, "imu/data", rclcpp::QoS(10), text_setting(node, "imu_frame_id"),
+            static_cast<std::size_t>(positive(node, "imu_queue_size", 64, 4096))),
+        gps(node, "gps/fix", rclcpp::QoS(10), text_setting(node, "gps_frame_id")),
+        cloud(node, "pointcloud", image_qos(), text_setting(node, "pointcloud_frame_id")) {
+    const auto file = text_setting(node, "camera_calibration_file");
+    if (!file.empty()) {
+      std::string name;
+      if (!camera_calibration_parsers::readCalibration(file, name, calibration) ||
+          !calibration.width || !calibration.height || !std::isfinite(calibration.k[0]) ||
+          !std::isfinite(calibration.k[4]) || calibration.k[0] <= 0 || calibration.k[4] <= 0) {
+        throw std::invalid_argument("Cannot load camera calibration from " + file);
+      }
+      info_pub = node.create_publisher<CameraInfo>("camera_info", image_qos(), publisher_options());
     }
-    cv_.notify_one();
+
+    const bool banner = setting(node, "show_banner", true);
+    if (setting(node, "diagnostics_enabled", true)) {
+      diagnostics = node.create_publisher<Diagnostics>("diagnostics", 10);
+      timer = node.create_wall_timer(std::chrono::seconds(1), [this] { report(); });
+    }
+    TimestampMapper mapper(text_setting(node, "timestamp_mode", "device"),
+                           setting(node, "timestamp_offset_ns", int64_t{0}));
+    transports = std::make_unique<Transports>(
+        config,
+        [this, mapper](sensor::SensorMessage&& sample) mutable {
+          return receive(std::move(sample), mapper);
+        },
+        node.get_logger());
+    if (banner) print_banner(config);
   }
 
-  std::optional<T> pop(const std::atomic<bool>& stop) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_.wait_for(lock, std::chrono::milliseconds(100),
-                 [&] { return item_.has_value() || stop.load(); });
-    if (!item_.has_value()) return std::nullopt;
-    std::optional<T> result = std::move(item_);
-    item_.reset();
-    return result;
+  bool receive(sensor::SensorMessage&& sample, TimestampMapper& mapper) {
+    const auto now = node.now().nanoseconds();
+    switch (sample.sensor_data_case()) {
+      case sensor::SensorMessage::kCamera: {
+        auto& data = *sample.mutable_camera();
+        if (data.frame_id().empty()) data.set_frame_id("color_image");
+        return camera.enqueue(std::move(data), mapper, now);
+      }
+      case sensor::SensorMessage::kDepth:
+        return depth.enqueue(std::move(*sample.mutable_depth()), mapper, now);
+      case sensor::SensorMessage::kImu:
+        return imu.enqueue(std::move(*sample.mutable_imu()), mapper, now);
+      case sensor::SensorMessage::kGps:
+        return gps.enqueue(std::move(*sample.mutable_gps()), mapper, now);
+      case sensor::SensorMessage::kPointcloud:
+        return cloud.enqueue(std::move(*sample.mutable_pointcloud()), mapper, now);
+      default:
+        return false;
+    }
   }
 
-private:
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  std::optional<T> item_;
+  void publish_camera_info(const sensor::CameraData& data,
+                           const sensor_msgs::msg::CompressedImage& msg) {
+    if (!info_pub) return;
+    if (data.width() != calibration.width || data.height() != calibration.height) {
+      RCLCPP_WARN_THROTTLE(node.get_logger(), *node.get_clock(), 5000,
+                           "Camera dimensions differ from calibration, skipping CameraInfo");
+      return;
+    }
+    calibration.header = msg.header;
+    info_pub->publish(calibration);
+  }
+
+  void report() {
+    const auto now = Clock::now();
+    const double elapsed = std::chrono::duration<double>(now - previous_report).count();
+    previous_report = now;
+    Diagnostics message;
+    message.header.stamp = node.now();
+    auto& transport = message.status.emplace_back();
+    const auto& wifi = transports->wifi_stats();
+    const auto& usb = transports->usb_stats();
+    if (config.wifi_enabled) metric(transport, "wifi_clients", wifi.connected.load());
+    if (config.usb_enabled) metric(transport, "usb_connected", usb.connected.load());
+    const auto rejected = wifi.rejected + usb.rejected;
+    const auto errors = wifi.errors + usb.errors;
+    metric(transport, "rejected", rejected);
+    metric(transport, "errors", errors);
+    const bool connected = wifi.connected || usb.connected;
+    transport.name = std::string(node.get_fully_qualified_name()) + ": transport";
+    transport.level = connected ? Status::OK : Status::WARN;
+    transport.message = connected ? "Connected" : "Waiting for a connection";
+    if (wifi.failed || usb.failed) {
+      transport.level = Status::ERROR;
+      transport.message = wifi.failed ? "WiFi listener stopped" : "USB client stopped";
+    } else if (errors + rejected != previous_transport_errors) {
+      transport.level = Status::WARN;
+      transport.message = "Transport errors or rejected input in the last interval";
+    }
+    previous_transport_errors = errors + rejected;
+
+    std::size_t i = 0;
+    auto add = [&](const char* name, const auto& worker) {
+      const auto& stats = worker.stats();
+      const auto queue = worker.queue_status();
+      auto& status = message.status.emplace_back();
+      status.name = std::string(node.get_fully_qualified_name()) + ": " + name;
+      const auto published = stats.published.load();
+      const auto lost = stats.dropped + stats.invalid + stats.errors;
+      const bool warning = lost != previous_lost[i];
+      status.level = warning ? Status::WARN : Status::OK;
+      status.message = warning ? "Samples lost in the last interval" : "OK";
+      metric(status, "received", stats.received.load());
+      metric(status, "published", published);
+      metric(status, "published_hz",
+             static_cast<double>(published - previous_published[i]) / elapsed);
+      metric(status, "dropped", stats.dropped.load());
+      metric(status, "invalid", stats.invalid.load());
+      metric(status, "errors", stats.errors.load());
+      metric(status, "queue_pending", queue.pending);
+      metric(status, "oldest_pending_us", queue.oldest_age.count());
+      metric(status, "last_enqueue_to_publish_us", stats.latency_us.load());
+      previous_published[i] = published;
+      previous_lost[i++] = lost;
+    };
+    add("camera", camera);
+    add("depth", depth);
+    add("imu", imu);
+    add("gps", gps);
+    add("pointcloud", cloud);
+    diagnostics->publish(message);
+  }
+
+  SensorStreamNode& node;
+  const TransportConfig config;
+  CameraInfo calibration;
+  rclcpp::Publisher<CameraInfo>::SharedPtr info_pub;
+  PublisherWorker<sensor::CameraData, sensor_msgs::msg::CompressedImage> camera;
+  PublisherWorker<sensor::DepthImage, sensor_msgs::msg::Image> depth;
+  PublisherWorker<sensor::IMUData, sensor_msgs::msg::Imu> imu;
+  PublisherWorker<sensor::NavSatFix, sensor_msgs::msg::NavSatFix> gps;
+  PublisherWorker<sensor::PointCloud2, sensor_msgs::msg::PointCloud2> cloud;
+  Clock::time_point previous_report{Clock::now()};
+  uint64_t previous_transport_errors{0};
+  std::array<uint64_t, 5> previous_published{}, previous_lost{};
+  rclcpp::Publisher<Diagnostics>::SharedPtr diagnostics;
+  // Destruction order matters. Stop callbacks before the publishers they use.
+  std::unique_ptr<Transports> transports;
+  rclcpp::TimerBase::SharedPtr timer;
 };
 
-// -------------------------
-// ROS 2 node
-// -------------------------
+SensorStreamNode::SensorStreamNode(const rclcpp::NodeOptions& options)
+    : Node("sensorstream_driver", options),
+      driver_(std::make_unique<Driver>(*this)) {}
 
-class SensorStreamNode : public rclcpp::Node {
-public:
-  SensorStreamNode() : Node("sensorstream_driver") {
-    declare_parameter("wifi_port", 5678);
-    declare_parameter("usb_port",  2345);
-
-    rclcpp::QoS camera_qos(rclcpp::KeepLast(5));
-    camera_qos.best_effort();
-
-    color_pub_ = create_publisher<sensor_msgs::msg::CompressedImage>(
-      "color_image/compressed", camera_qos);
-    depth_pub_ = create_publisher<sensor_msgs::msg::Image>(
-      "depth_image", rclcpp::QoS(10));
-    imu_pub_   = create_publisher<sensor_msgs::msg::Imu>(
-      "imu/data", rclcpp::QoS(10));
-    gps_pub_   = create_publisher<sensor_msgs::msg::NavSatFix>(
-      "gps/fix", rclcpp::QoS(10));
-    pcl_pub_   = create_publisher<sensor_msgs::msg::PointCloud2>(
-      "pointcloud", camera_qos);
-
-    stop_.store(false);
-
-    camera_worker_ = std::thread([this] { camera_loop();     });
-    depth_worker_  = std::thread([this] { depth_loop();      });
-    imu_worker_    = std::thread([this] { imu_loop();        });
-    gps_worker_    = std::thread([this] { gps_loop();        });
-    pcl_worker_    = std::thread([this] { pointcloud_loop(); });
-  }
-
-  ~SensorStreamNode() {
-    stop_.store(true);
-    if (camera_worker_.joinable()) camera_worker_.join();
-    if (depth_worker_.joinable())  depth_worker_.join();
-    if (imu_worker_.joinable())    imu_worker_.join();
-    if (gps_worker_.joinable())    gps_worker_.join();
-    if (pcl_worker_.joinable())    pcl_worker_.join();
-  }
-
-  int wifi_port() const { return get_parameter("wifi_port").as_int(); }
-  int usb_port()  const { return get_parameter("usb_port").as_int();  }
-
-  void enqueue_camera(CameraFrame frame)         { camera_q_.push(std::move(frame)); }
-  void enqueue_depth(DepthFrame frame)           { depth_q_.push(std::move(frame));  }
-  void enqueue_imu(sensor::IMUData imu)          { imu_q_.push(std::move(imu));      }
-  void enqueue_gps(sensor::NavSatFix gps)        { gps_q_.push(std::move(gps));      }
-  void enqueue_pointcloud(sensor::PointCloud2 pc){ pcl_q_.push(std::move(pc));       }
-
-private:
-  rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr color_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr           depth_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr             imu_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::NavSatFix>::SharedPtr       gps_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr     pcl_pub_;
-
-  LatestQueue<CameraFrame>        camera_q_;
-  LatestQueue<DepthFrame>         depth_q_;
-  LatestQueue<sensor::IMUData>    imu_q_;
-  LatestQueue<sensor::NavSatFix>  gps_q_;
-  LatestQueue<sensor::PointCloud2> pcl_q_;
-
-  std::atomic<bool> stop_;
-  std::thread camera_worker_;
-  std::thread depth_worker_;
-  std::thread imu_worker_;
-  std::thread gps_worker_;
-  std::thread pcl_worker_;
-
-  static builtin_interfaces::msg::Time ns_to_stamp(uint64_t ns) {
-    builtin_interfaces::msg::Time t;
-    t.sec    = static_cast<int32_t>(ns / 1'000'000'000ULL);
-    t.nanosec = static_cast<uint32_t>(ns % 1'000'000'000ULL);
-    return t;
-  }
-
-  void camera_loop() {
-    while (!stop_.load()) {
-      auto item = camera_q_.pop(stop_);
-      if (!item || item->timestamp_ns == 0) continue;
-
-      auto msg = std::make_unique<sensor_msgs::msg::CompressedImage>();
-      msg->header.stamp    = ns_to_stamp(item->timestamp_ns);
-      msg->header.frame_id = "color_image";
-      msg->format          = "jpeg";
-      msg->data            = std::move(item->jpeg_data);
-      color_pub_->publish(std::move(msg));
-    }
-  }
-
-  void depth_loop() {
-    while (!stop_.load()) {
-      auto item = depth_q_.pop(stop_);
-      if (!item || item->timestamp_ns == 0 || item->width == 0 || item->height == 0) continue;
-
-      auto msg = std::make_unique<sensor_msgs::msg::Image>();
-      msg->header.stamp    = ns_to_stamp(item->timestamp_ns);
-      msg->header.frame_id = item->frame_id;
-      msg->width           = item->width;
-      msg->height          = item->height;
-      msg->encoding        = "16UC1";
-      msg->is_bigendian    = false;
-      msg->step            = item->width * sizeof(uint16_t);
-      msg->data.resize(item->depth_data.size() * sizeof(uint16_t));
-      std::memcpy(msg->data.data(), item->depth_data.data(), msg->data.size());
-      depth_pub_->publish(std::move(msg));
-    }
-  }
-
-  void imu_loop() {
-    while (!stop_.load()) {
-      auto item = imu_q_.pop(stop_);
-      if (!item || item->timestamp() == 0) continue;
-
-      auto msg = std::make_unique<sensor_msgs::msg::Imu>();
-      msg->header.stamp    = ns_to_stamp(item->timestamp());
-      msg->header.frame_id = item->frame_id();
-      msg->orientation.x   = item->orientation().x();
-      msg->orientation.y   = item->orientation().y();
-      msg->orientation.z   = item->orientation().z();
-      msg->orientation.w   = item->orientation().w();
-      msg->angular_velocity.x    = item->gyro().x();
-      msg->angular_velocity.y    = item->gyro().y();
-      msg->angular_velocity.z    = item->gyro().z();
-      msg->linear_acceleration.x = item->accel().x();
-      msg->linear_acceleration.y = item->accel().y();
-      msg->linear_acceleration.z = item->accel().z();
-      imu_pub_->publish(std::move(msg));
-    }
-  }
-
-  void gps_loop() {
-    while (!stop_.load()) {
-      auto item = gps_q_.pop(stop_);
-      if (!item || item->timestamp() == 0) continue;
-
-      auto msg = std::make_unique<sensor_msgs::msg::NavSatFix>();
-      msg->header.stamp    = ns_to_stamp(item->timestamp());
-      msg->header.frame_id = item->frame_id();
-      msg->status.status   = static_cast<int8_t>(item->status().status());
-      msg->status.service  = static_cast<uint16_t>(item->status().service());
-      msg->latitude        = item->latitude();
-      msg->longitude       = item->longitude();
-      msg->altitude        = item->altitude();
-      const auto& cov = item->position_covariance();
-      for (int i = 0, n = std::min(9, cov.size()); i < n; ++i) {
-        msg->position_covariance[i] = cov[i];
-      }
-      msg->position_covariance_type =
-        static_cast<uint8_t>(item->position_covariance_type());
-      gps_pub_->publish(std::move(msg));
-    }
-  }
-
-  void pointcloud_loop() {
-    while (!stop_.load()) {
-      auto item = pcl_q_.pop(stop_);
-      if (!item || item->timestamp() == 0) continue;
-
-      auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
-      msg->header.stamp    = ns_to_stamp(item->timestamp());
-      msg->header.frame_id = item->frame_id();
-      msg->height          = item->height();
-      msg->width           = item->width();
-      msg->is_bigendian    = item->is_bigendian();
-      msg->point_step      = item->point_step();
-      msg->row_step        = item->row_step();
-      msg->is_dense        = item->is_dense();
-
-      const std::string& raw = item->data();
-      msg->data.assign(reinterpret_cast<const uint8_t*>(raw.data()),
-                       reinterpret_cast<const uint8_t*>(raw.data()) + raw.size());
-
-      for (const auto& f : item->fields()) {
-        sensor_msgs::msg::PointField pf;
-        pf.name     = f.name();
-        pf.offset   = f.offset();
-        pf.datatype = static_cast<uint8_t>(f.datatype());
-        pf.count    = f.count();
-        msg->fields.push_back(std::move(pf));
-      }
-
-      pcl_pub_->publish(std::move(msg));
-    }
-  }
-};
+SensorStreamNode::~SensorStreamNode() = default;
 
 }  // namespace sensorstream
 
-
-int main(int argc, char* argv[]) {
-  rclcpp::init(argc, argv);
-
-  auto node = std::make_shared<sensorstream::SensorStreamNode>();
-
-  const int wifi_port = node->wifi_port();
-  const int usb_port  = node->usb_port();
-
-  sensorstream::print_banner(wifi_port, usb_port);
-
-  // Capture node by value so the shared_ptr refcount keeps the node alive
-  // even if stop_flag races with thread teardown.
-  sensorstream::MessageCallbacks cb;
-  cb.on_camera     = [node](sensorstream::CameraFrame f) { node->enqueue_camera(std::move(f));     };
-  cb.on_depth      = [node](sensorstream::DepthFrame f)  { node->enqueue_depth(std::move(f));      };
-  cb.on_imu        = [node](sensor::IMUData d)            { node->enqueue_imu(std::move(d));        };
-  cb.on_gps        = [node](sensor::NavSatFix d)          { node->enqueue_gps(std::move(d));        };
-  cb.on_pointcloud = [node](sensor::PointCloud2 d)        { node->enqueue_pointcloud(std::move(d)); };
-
-  std::atomic<bool> stop_flag{false};
-
-  std::thread wifi_thread([&cb, &stop_flag, wifi_port] {
-    sensorstream::start_wifi_server(cb, wifi_port, stop_flag);
-  });
-  std::thread usb_thread([&cb, &stop_flag, usb_port] {
-    sensorstream::start_usb_client(cb, usb_port, stop_flag);
-  });
-
-  rclcpp::spin(node);
-  rclcpp::shutdown();
-
-  stop_flag.store(true);
-  if (wifi_thread.joinable()) wifi_thread.join();
-  if (usb_thread.joinable())  usb_thread.join();
-
-  return 0;
-}
+RCLCPP_COMPONENTS_REGISTER_NODE(sensorstream::SensorStreamNode)

@@ -8,15 +8,20 @@
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
+  <depend>builtin_interfaces</depend>
+  <depend>camera_calibration_parsers</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>rcl_interfaces</depend>
   <depend>rclcpp</depend>
+  <depend>rclcpp_components</depend>
   <depend>sensor_msgs</depend>
 
-  <build_depend>libprotobuf-dev</build_depend>
-  <build_depend>protobuf-compiler</build_depend>
-  <build_depend>libusbmuxd-dev</build_depend>
+  <build_depend>pkg-config</build_depend>
+  <build_depend>protobuf-dev</build_depend>
+  <exec_depend>protobuf</exec_depend>
+  <!-- Optional USB dependencies require manual installation. See README.md. -->
 
-  <exec_depend>libprotobuf-dev</exec_depend>
-  <exec_depend>libusbmuxd-dev</exec_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

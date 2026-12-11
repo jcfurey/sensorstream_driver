@@ -1,82 +1,69 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
-#include <string>
-#include <thread>
-#include <unordered_map>
+#include <map>
+#include <optional>
 #include <vector>
 
 #include "sensor.pb.h"
 
 namespace sensorstream {
 
-// Callback invoked for each decoded sensor message.
-// The variant carries the specific message type.
-struct CameraFrame {
-  std::vector<uint8_t> jpeg_data;
-  uint64_t timestamp_ns;
+enum class Transport { WiFi, USB };
+
+// The handler returns false for an invalid sensor sample. Each decoder owns a
+// copy of the handler, including any state specific to the sender's clock.
+using MessageHandler = std::function<bool(sensor::SensorMessage&&)>;
+
+struct TransportStats {
+  std::atomic<uint32_t> connected{0};
+  std::atomic<uint64_t> rejected{0};
+  std::atomic<uint64_t> errors{0};
+  std::atomic<bool> failed{false};
 };
 
-struct DepthFrame {
-  std::vector<uint16_t> depth_data;  // row-major, mm units
-  uint32_t width;
-  uint32_t height;
-  uint64_t timestamp_ns;
-  std::string frame_id;
-};
-
-using OnCamera     = std::function<void(CameraFrame)>;
-using OnDepth      = std::function<void(DepthFrame)>;
-using OnImu        = std::function<void(sensor::IMUData)>;
-using OnGps        = std::function<void(sensor::NavSatFix)>;
-using OnPointCloud = std::function<void(sensor::PointCloud2)>;
-
-struct MessageCallbacks {
-  OnCamera     on_camera;
-  OnDepth      on_depth;
-  OnImu        on_imu;
-  OnGps        on_gps;
-  OnPointCloud on_pointcloud;
-};
-
-// -------------------------
-// WiFi server
-// -------------------------
-
-// Starts a blocking TCP server on the given port.
-// Spawns one thread per client connection.
-// Call from a dedicated thread; loops until stop_flag is set.
-void start_wifi_server(MessageCallbacks callbacks, int port,
-                       const std::atomic<bool>& stop_flag);
-
-// -------------------------
-// USB client (PeerTalk via libusbmuxd)
-// -------------------------
-
-// Connects directly to the iPhone on the given port via usbmuxd with automatic
-// device discovery and reconnection. No external iproxy process needed.
-// Call from a dedicated thread; loops until stop_flag is set.
-void start_usb_client(MessageCallbacks callbacks, int port,
-                      const std::atomic<bool>& stop_flag);
-
-// -------------------------
-// Internal — chunk reassembly (used by WiFi handler)
-// -------------------------
-
-class ChunkReceiver {
+class StreamDecoder {
 public:
-  explicit ChunkReceiver(uint32_t message_id);
-  void add_chunk(uint32_t sequence, std::vector<uint8_t> data, bool is_last);
-  bool is_complete() const;
-  std::vector<uint8_t> reconstruct() const;
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::size_t kMaxMessageBytes = 32 * 1024 * 1024;
+  static constexpr std::size_t kMaxPending = 8;
+  static constexpr uint32_t kMaxChunks = 4096;
+  static constexpr auto kTimeout = std::chrono::seconds(5);
+
+  StreamDecoder(Transport transport, MessageHandler handler, TransportStats& stats);
+
+  // False means framing has been lost and the connection must be closed.
+  bool feed(const uint8_t* data, std::size_t size, Clock::time_point now = Clock::now());
+  bool expire(Clock::time_point now = Clock::now());
 
 private:
-  uint32_t message_id_;
-  std::unordered_map<uint32_t, std::vector<uint8_t>> chunks_;
-  bool last_received_{false};
+  struct Assembly {
+    Clock::time_point started;
+    // Most frames arrive in order over TCP. Only allocate separate chunks for gaps.
+    std::vector<uint8_t> data;
+    uint32_t next{0};
+    std::map<uint32_t, std::vector<uint8_t>> later;
+    std::optional<uint32_t> last;
+    std::size_t bytes{0};
+  };
+
+  void wifi_chunk(const uint8_t* header, const uint8_t* data, std::size_t size,
+                  Clock::time_point now);
+  void usb_frame(const uint8_t* header, const uint8_t* data, std::size_t size);
+  void dispatch(const uint8_t* data, std::size_t size);
+  void discard(uint32_t id);
+
+  Transport transport_;
+  MessageHandler handler_;
+  TransportStats& stats_;
+  std::vector<uint8_t> buffer_, spare_;
+  std::optional<Clock::time_point> partial_since_;
+  std::map<uint32_t, Assembly> pending_;
+  std::size_t pending_bytes_{0};
 };
 
 }  // namespace sensorstream

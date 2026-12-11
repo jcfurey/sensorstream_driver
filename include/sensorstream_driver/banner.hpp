@@ -2,6 +2,7 @@
 
 namespace sensorstream {
 
-void print_banner(int wifi_port, int usb_port);
+struct TransportConfig;
+void print_banner(const TransportConfig& config);
 
 }  // namespace sensorstream
